@@ -1,5 +1,7 @@
 # Getting started
 
+For the experimental SmoothieV2 simulator, see [SmoothieV2 support](smoothiev2.md). The instructions below describe SmoothieV1.
+
 ## Requirements
 
 - Linux, `g++` with GNU C++14 support, `make` and `python3` 3. It is developed and tested on Linux with Python 3.11; the checkers use only the Python standard library. The release workflow builds and checks on Ubuntu 24.04. To install from a release instead of a checkout, see [Installation](installation.md).

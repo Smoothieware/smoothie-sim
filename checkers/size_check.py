@@ -11,10 +11,14 @@ AHB RAM 0x2007C000-0x2008FFFF. Flash used = sections placed in flash (.text, .AR
 RAM used = .data + .bss + other sections placed in RAM. Heap and stack are not static, so they are
 not counted here; the free-heap figure on a real board still has to be read with `M[...]` / `mem`.
 """
-import argparse, json, subprocess, sys
+import argparse, json, re, subprocess, sys
 
 FLASH = (0x0, 0x80000)
 RAMS = {"ram": (0x10000000, 0x10008000), "ahb_ram": (0x2007C000, 0x20090000)}
+STM32_FLASH = (0x08000000, 0x08200000)
+STM32_RAMS = {'itcm': (0x00000000, 0x00010000), 'dtcm': (0x20000000, 0x20020000),
+              'axi_sram': (0x24000000, 0x24080000), 'sram1': (0x30000000, 0x30020000),
+              'sram2': (0x30020000, 0x30040000)}
 
 
 def run(cmd):
@@ -52,6 +56,41 @@ def classify(sections, data_load_size=0):
     return use, by_section
 
 
+def parse_objdump_sections(text):
+    """Read section VMAs, load addresses and flags from objdump -h."""
+    lines = text.splitlines()
+    sections = []
+    for i, line in enumerate(lines):
+        match = re.match(r'^\s*\d+\s+(\S+)\s+([\da-fA-F]+)\s+([\da-fA-F]+)\s+([\da-fA-F]+)\s+', line)
+        if match and i + 1 < len(lines):
+            name, size, vma, lma = match.groups()
+            sections.append((name, int(size, 16), int(vma, 16), int(lma, 16),
+                             set(lines[i + 1].strip().split(', '))))
+    if not sections:
+        raise ValueError('no sections found in objdump output')
+    return sections
+
+
+def classify_stm32(sections):
+    use = {'flash': 0, **{name: 0 for name in STM32_RAMS}}
+    by_section = {}
+    for name, size, vma, lma, flags in sections:
+        if not size or 'ALLOC' not in flags:
+            continue
+        for key, (lo, hi) in STM32_RAMS.items():
+            if lo <= vma < hi:
+                if vma + size > hi:
+                    raise ValueError(f'{name} exceeds {key}')
+                use[key] += size
+                by_section[name] = (key, size)
+                break
+        if 'LOAD' in flags and STM32_FLASH[0] <= lma < STM32_FLASH[1]:
+            if lma + size > STM32_FLASH[1]:
+                raise ValueError(f'{name} exceeds flash')
+            use['flash'] += size
+    return use, by_section
+
+
 def parse_nm(text):
     syms = {}
     for line in text.splitlines():
@@ -67,15 +106,17 @@ def parse_nm(text):
     return syms
 
 
-def load(elf, size_file, nm_file, tool_prefix):
-    size_txt = open(size_file).read() if size_file else run([tool_prefix + "size", "-A", elf])
+def load(elf, size_file, nm_file, tool_prefix, architecture='lpc1769'):
+    command = ['objdump', '-h'] if architecture == 'stm32h745' else ['size', '-A']
+    size_txt = open(size_file).read() if size_file else run([tool_prefix + command[0], command[1], elf])
     if nm_file:
         nm_txt = open(nm_file).read()
     elif elf:
         nm_txt = run([tool_prefix + "nm", "--size-sort", "-S", "-C", elf])
     else:
         nm_txt = ""
-    use, secs = classify(parse_size_a(size_txt))
+    use, secs = (classify_stm32(parse_objdump_sections(size_txt)) if architecture == 'stm32h745'
+                 else classify(parse_size_a(size_txt)))
     return use, secs, parse_nm(nm_txt)
 
 
@@ -85,6 +126,8 @@ def main():
     ap.add_argument("--ref-size-file"); ap.add_argument("--cand-size-file")
     ap.add_argument("--ref-nm-file"); ap.add_argument("--cand-nm-file")
     ap.add_argument("--tool-prefix", default="arm-none-eabi-")
+    ap.add_argument('--architecture', choices=('lpc1769', 'stm32h745'), default='lpc1769',
+                    help='target architecture; STM32 size files contain objdump -h output')
     ap.add_argument("--max-flash-increase", type=int, default=None, help="bytes; fail above this")
     ap.add_argument("--max-ram-increase", type=int, default=None, help="bytes (RAM + AHB RAM); fail above this")
     ap.add_argument("--top", type=int, default=15)
@@ -92,10 +135,12 @@ def main():
     a = ap.parse_args()
     if not ((a.ref_elf or a.ref_size_file) and (a.cand_elf or a.cand_size_file)):
         ap.error("need a reference and a candidate (ELF or size file)")
-    ru, rs, rsym = load(a.ref_elf, a.ref_size_file, a.ref_nm_file, a.tool_prefix)
-    cu, cs, csym = load(a.cand_elf, a.cand_size_file, a.cand_nm_file, a.tool_prefix)
+    ru, rs, rsym = load(a.ref_elf, a.ref_size_file, a.ref_nm_file, a.tool_prefix, a.architecture)
+    cu, cs, csym = load(a.cand_elf, a.cand_size_file, a.cand_nm_file, a.tool_prefix, a.architecture)
     rows = []
-    for k, label in (("flash", "Flash"), ("ram", "RAM"), ("ahb_ram", "AHB RAM")):
+    labels = (("flash", "Flash"), ("ram", "RAM"), ("ahb_ram", "AHB RAM")) if a.architecture == 'lpc1769' else (
+        ('flash', 'Flash'), ('itcm', 'ITCM'), ('dtcm', 'DTCM'), ('axi_sram', 'AXI SRAM'), ('sram1', 'SRAM1'), ('sram2', 'SRAM2'))
+    for k, label in labels:
         rows.append({"memory": label, "reference": ru[k], "candidate": cu[k], "delta": cu[k] - ru[k],
                      "percent": round(100.0 * (cu[k] - ru[k]) / ru[k], 3) if ru[k] else None})
     changes = []
@@ -104,7 +149,7 @@ def main():
         if r[0] != c[0]:
             changes.append({"symbol": n, "reference": r[0], "candidate": c[0], "delta": c[0] - r[0], "kind": c[1] if c[0] else r[1]})
     changes.sort(key=lambda x: -abs(x["delta"]))
-    ram_delta = rows[1]["delta"] + rows[2]["delta"]
+    ram_delta = sum(row['delta'] for row in rows[1:])
     problems = []
     if a.max_flash_increase is not None and rows[0]["delta"] > a.max_flash_increase:
         problems.append(f"flash grew by {rows[0]['delta']} bytes (limit {a.max_flash_increase})")

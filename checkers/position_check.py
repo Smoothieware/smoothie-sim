@@ -22,8 +22,26 @@ def config_value(text, key):
     return m.group(1) if m else None
 
 
+def v2_config_value(text, section, key):
+    in_section = False
+    result = None
+    for raw in text.splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if line.startswith('[') and line.endswith(']'):
+            if line[1:-1].strip() == section:
+                in_section = True
+            elif in_section:
+                break
+        elif in_section and '=' in line:
+            name, value = line.split('=', 1)
+            if name.strip() == key:
+                result = value.strip()
+    return result
+
+
 def is_cartesian(config_text):
-    return (config_value(config_text, "arm_solution") or "cartesian") == "cartesian"
+    solution = v2_config_value(config_text, 'motion control', 'arm_solution')
+    return (solution or config_value(config_text, "arm_solution") or "cartesian") == "cartesian"
 
 
 def destination(gcode_text):
@@ -57,6 +75,15 @@ def check(res, sim, gcode_text, config_text):
         res.add("pulse position vs machine position vs G-code destination", "info", "not checked: this simulator build does not report the positions")
         return
     if not is_cartesian(config_text):
+        initial = sim.get('initial_steps')
+        pulses, counter = sim['pulse_position'], sim['final_steps']
+        if initial and len(initial) == len(pulses) == len(counter) and destination(gcode_text)[3] is None:
+            n = len(initial)
+            bad = [(i, initial[i] + pulses[i], counter[i]) for i in range(n)
+                   if initial[i] + pulses[i] != counter[i]]
+            res.expect('pulses on the step and direction pins equal the motor step counter', not bad,
+                       'equal on every axis relative to initial position',
+                       '; '.join('axis %d: initial plus pulses %d, counter %d' % b for b in bad))
         res.add("pulse position vs machine position vs G-code destination", "info", "not checked: arm solution is not cartesian")
         return
     x, y, z, why = destination(gcode_text)
@@ -64,7 +91,8 @@ def check(res, sim, gcode_text, config_text):
         res.add("pulse position vs machine position vs G-code destination", "info", "not checked: " + why)
         return
     dest = [x, y, z]
-    spm = [float(config_value(config_text, k) or sim["steps_per_mm"][i]) for i, k in enumerate(SPM_KEYS)]
+    spm = [float(v2_config_value(config_text, 'actuator', k.replace('_steps_per_mm', '.steps_per_mm')) or
+                 config_value(config_text, k) or sim["steps_per_mm"][i]) for i, k in enumerate(SPM_KEYS)]
     pulses, counter, mp = sim["pulse_position"], sim["final_steps"], sim["machine_position"]
     n = min(3, len(pulses))
     bad = [(AXES[i], pulses[i], counter[i]) for i in range(n) if pulses[i] != counter[i]]

@@ -37,6 +37,13 @@ class PositionCheck(unittest.TestCase):
         st = run(sim([800, 0, 400]), cfg=CFG.replace("alpha_steps_per_mm 80", "alpha_steps_per_mm 160"))
         self.assertEqual(st["emitted pulses equal destination x steps/mm from the config"], "fail")
 
+    def test_version2_configuration_uses_its_own_steps_and_kinematics(self):
+        config = '[motion control]\narm_solution = cartesian\n[actuator]\nalpha.steps_per_mm = 160\nbeta.steps_per_mm = 80\ngamma.steps_per_mm = 400\n'
+        self.assertEqual(run(sim([800, 0, 400]), cfg=config)["emitted pulses equal destination x steps/mm from the config"], "fail")
+        self.assertEqual(list(run(sim([0, 0, 0]), cfg=config.replace('cartesian', 'linear_delta')).values()), ['info'])
+        config = config.replace('alpha.steps_per_mm = 160', 'alpha.steps_per_mm = 160\nalpha.steps_per_mm = 80')
+        self.assertEqual(run(sim([800, 0, 400]), cfg=config)["emitted pulses equal destination x steps/mm from the config"], "pass")
+
     def test_inverted_direction(self):
         st = run(sim([-800, 0, 400]))
         self.assertEqual(st["emitted pulses equal destination x steps/mm from the config"], "fail")
@@ -45,6 +52,16 @@ class PositionCheck(unittest.TestCase):
     def test_counter_disagrees_with_pins(self):
         st = run(sim([798, 0, 400], counter=[800, 0, 400]))
         self.assertEqual(st["pulses on the step and direction pins equal the motor step counter"], "fail")
+
+    def test_nonlinear_pulses_are_checked_relative_to_initial_counters(self):
+        config = '[motion control]\narm_solution = linear_delta\n'
+        data = sim([-39, 40, 0], counter=[17327, 17406, 17366])
+        data['initial_steps'] = [17366, 17366, 17366]
+        name = 'pulses on the step and direction pins equal the motor step counter'
+        self.assertEqual(run(data, gcode='G1 X1\n', cfg=config)[name], 'pass')
+        data['pulse_position'][0] -= 1
+        self.assertEqual(run(data, gcode='G1 X1\n', cfg=config)[name], 'fail')
+        self.assertEqual(list(run(data, gcode='G92 X0\n', cfg=config).values()), ['info'])
 
     def test_robot_position_off(self):
         self.assertEqual(run(sim([800, 0, 400], mp=(9, 0, 1)))["Robot machine position equals the G-code destination"], "fail")

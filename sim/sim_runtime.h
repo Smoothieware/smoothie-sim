@@ -5,6 +5,11 @@
 #include <vector>
 #include <map>
 #include <utility>
+#include <cstring>
+
+struct StaticNameLess {
+    bool operator()(const char *a, const char *b) const { return std::strcmp(a, b) < 0; }
+};
 
 struct BlockRec {
     int index = 0;
@@ -45,6 +50,9 @@ struct HandlerStat {
     uint64_t calls = 0, self_us = 0, max_self_us = 0;
 };
 
+struct ElapsedStat { uint64_t total_us = 0, max_us = 0; };
+struct TaskDelayStat { uint64_t calls = 0, total_us = 0, max_us = 0; };
+
 struct SimState {
     std::vector<int> queued_lines;   // G-code line that produced each queued block, in queue order
     int adc_value = 3900;           // 12-bit raw ADC value fed to every channel (default is about 25 C on a 100k thermistor)
@@ -62,7 +70,17 @@ struct SimState {
     std::vector<int32_t> last_steps;                // last observed current_step per actuator
     std::vector<int64_t> pulse_position;            // position integrated from the step and direction pin levels at every emitted pulse
     std::vector<WaitRec> waits;
+    TaskDelayStat v2_player_delays;
     std::map<std::string, HandlerStat> handlers;    // "Module::EVENT"
+    std::map<std::string, uint64_t> v2_module_callback_counts;
+    std::map<std::string, ElapsedStat> v2_module_callback_elapsed_us;
+    std::map<std::string, uint64_t> v2_command_callback_counts;
+    std::map<std::string, uint64_t> v2_timer_callback_counts;
+    std::map<std::string, ElapsedStat> v2_timer_callback_elapsed_us;
+    std::map<std::string, uint64_t> v2_handler_callback_counts;
+    // Keys are static string literals injected at each firmware method definition.
+    std::map<const char *, uint64_t, StaticNameLess> v2_handler_method_counts;
+    std::map<const char *, ElapsedStat, StaticNameLess> v2_handler_method_elapsed_us;
     std::map<std::string, std::vector<std::string>> hooks; // module -> events it was called for
     std::string serial_out;
     // call stack bookkeeping

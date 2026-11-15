@@ -2,7 +2,87 @@
 
 ## [Unreleased]
 
+### Fixed
+- Undriven SmoothieV2 inputs now honor the firmware's default pull-up and configured pull-down, while external pin levels take precedence.
+- SmoothieV2 pins constructed with an input or output type apply the requested direction, including when a pin is reused.
+- SmoothieV2 interrupt pins switch to input mode so simulated input providers remain visible.
+- SmoothieV2 builds honor the selected development board and use its motor-driver SPI defaults.
+- SmoothieV2 simulated GPIO interrupt callbacks use interrupt context for mutex operations.
+- A replacement SmoothieV2 player task cannot release a mutex owned by an earlier player task.
+- SmoothieV2 playback dispatches supported console commands from queued files.
+- SmoothieV2 mutexes reject release by a different simulated execution context.
+- SmoothieV2 runs console commands invoked by firmware modules and reports unhandled nested commands.
+- SmoothieV2 reports firmware errors from queued and nested module commands even when their output stream is silent.
+- SmoothieV2 motion checkers account for nonzero initial actuator positions used by nonlinear kinematics.
+- Nonlinear SmoothieV2 motion checks compare emitted pulses with changes in actuator counters when starting positions are available.
+- SmoothieV2 module workloads fail when the firmware reports a command error, including in additional workloads.
+- The step checker reports firmware command errors instead of accepting a rejected motion as an empty successful plan.
+- SmoothieV2 memory estimates retain firmware command-handler allocations when compiler inlining hides their firmware stack frames.
+- SmoothieV2 staged Z-probe firmware rejects invalid leveling and calibration strategies and checks for missing strategies instead of dereferencing null pointers.
+- Document the SmoothieV2 square-and-arc checker case and the planner failure observed in host simulation.
+- The planner checker rejects deceleration points beyond the block's total duration.
+- SmoothieV2 memory estimates exclude simulator-created timer instrumentation wrappers from the firmware heap.
+- SmoothieV2 software-timer callbacks are serialized, preserving panel updates when timer-driven firmware operations overlap.
+- SmoothieV2 timer events are rechecked after a step interrupt advances the scheduler, preventing a previously dispatched event from firing twice.
+- The SmoothieV2 static wait scan recognizes registered command-handler paths when labeling calls in the same source file.
+- SmoothieV2 module checks retain observed failures while warning that handler instrumentation is incomplete.
+- SmoothieV2 file reset waits for the aborted player task to exit before restarting playback, allowing `M26` to work with the cooperative player.
+- SmoothieV2 accepts disabled digital-readout configuration sections while still rejecting enabled readouts that the simulator cannot model.
+
 ### Added
+- SmoothieV2 results and checker reports record inclusive simulated elapsed time for observed module broadcasts.
+- SmoothieV2 results and checker reports record inclusive simulated elapsed time for recognized periodic timer callbacks.
+- SmoothieV2 results and checker reports summarize completed player task delays and their elapsed simulated time separately from handler waits.
+- SmoothieV2 workloads can inject repeated rising-edge interrupt pulses for devices such as filament encoders.
+- SmoothieV2 accepts an initial thermistor ADC reading through the existing simulator command-line option.
+- SmoothieV2 interrupt exploration can inject a nearly due step using a configurable time window.
+- SmoothieV2 interrupt exploration models shared conveyor flag writes and counts interrupted writes that overwrite another flag.
+- SmoothieV2 checker runs can use a separate uninstrumented simulator for memory estimates while collecting coverage with the main simulator.
+- The SmoothieV2 command thread and cooperative player wait for a held mutex up to the requested timeout.
+- The report shows partial SmoothieV2 handler elapsed simulated time with its measurement limits.
+- SmoothieV2 workloads can drive simulated external button-box inputs by name.
+- Document SmoothieV2 coupled-axis, delta and SCARA motion checks and the unequal-arm SCARA discrepancy observed in host simulation.
+- The report displays recognized SmoothieV2 command-handler and periodic callback line coverage with explicit partial-coverage labels.
+- An optional SmoothieV2 coverage build supplies compiler line and call counts for recognized command-handler and periodic timer methods to the module checker, with isolated counters for each checker run.
+- SmoothieV2 interrupt exploration counts planner maximum-rate writes that occur after the simulated step interrupt starts the block.
+- SmoothieV2 runs the firmware thermistor-list console command and instruments recognized static handlers defined in another source file.
+- SmoothieV2 records inclusive simulated elapsed time for recognized command-handler methods and merges these observations across checker workloads.
+- SmoothieV2 results count entries to methods registered as command handlers in recognized direct binding forms; this is partial coverage instrumentation.
+- SmoothieV2 runs the ST7920 graphical-display driver with a serial graphics-memory model and simulator-only pixel assertions.
+- SmoothieV2 results count completed module halt and command-context callbacks, without claiming full handler coverage or timing.
+- SmoothieV2 results count command-handler invocations by G-code, M-code or console command; the module checker preserves and merges those partial counts.
+- SmoothieV2 results and module-checker JSON count named periodic callbacks for recognized ticker registrations.
+- SmoothieV2 command-handler counts include the callback's declaring class when recognizable, with other callback types marked unattributed.
+- SmoothieV2 runs the electronic-leadscrew firmware and TM1638 panel driver with simulated buttons and display register assertions.
+- SmoothieV2 runs lathe spindle-speed and synchronized-motion firmware with simulated index pulses, a 16-bit encoder counter and scheduled stop requests for manual mode.
+- SmoothieV2 manual pulse generators use the firmware's quadrature decoder and support per-axis or shared handwheels with `M922` axis selection.
+- SmoothieV2 runs the firmware digital readout and MAX7219 driver with individual or cascaded displays, decoding their serial pin transitions and supporting workload assertions on display registers.
+- Experimental SmoothieV2 simulator: stages firmware source and runs its G-code parser, motion core, extruder, endstops, Z probe, thermistor and MAX31855 temperature control, switches, temperature-triggered switches, kill button and laser module against simulated timers and pins. Hardware PWM models channel allocation, frequency and duty cycle. Other modules and full checker parity are not yet implemented.
+- SmoothieV2 workloads can set a MAX31855 temperature or simulate an open circuit or short using `;@sim thermocouple <chip-select-pin> <degrees-C|open|short-gnd|short-vcc>`.
+- SmoothieV2 can run a filament switch, bulge input or encoder through the firmware's suspend handler and resume afterward. The staged firmware initializes a pointer that is otherwise uninitialized on the bulge path.
+- SmoothieV2 can load the firmware's suspend and resume commands with a configured player even when filament detection is disabled.
+- SmoothieV2 can run the firmware file player cooperatively through its command queue, with `play`, pause, resume, progress and abort controls. A configured SD-card directory supplies startup files and `M23`/`M32` selections.
+- SmoothieV2 can inject step interrupts around the planner lock and report whether the target block started or protected updates occurred while it was ticking.
+- SmoothieV2 workloads can schedule a physical input change with `;@sim pin-after <milliseconds> <pin> <level>`, including while firmware runs a homing move.
+- SmoothieV2 allocation traces identify the STM32 heap, DTCM and SRAM1 pools. A linker-map parser and memory checker replay those pools separately when an STM32H745 firmware map and ELF are supplied; without them memory use is not measured.
+- The firmware size checker can compare STM32H745 ELF files, separating flash, ITCM, DTCM, AXI SRAM, SRAM1 and SRAM2 and accounting for RAM sections' flash load images.
+- The end-of-job position checker reads SmoothieV2 kinematics and actuator steps-per-millimetre from its sectioned configuration.
+- The temperature fault checker recognizes SmoothieV2 temperature-control configuration.
+- SmoothieV2 fault checks recognize section headers with trailing text accepted by the firmware.
+- The module checker reports SmoothieV2 handler timing and coverage as not measured until the simulator supplies instrumentation.
+- The SmoothieV2 static module scan flags `safe_sleep` and FreeRTOS task delays for context-sensitive review.
+- SmoothieV2 runs explicitly configured TMC2590 and TMC2660 firmware drivers and motor-current commands against a simulated SPI register model, with optional register-write tracing. Compatible Trinamic motors can be slaved to a primary axis; an optional motor trace records their physical pulse positions separately.
+- SmoothieV2 task delays advance simulated time and service timers; the simulated task tick count no longer wraps at the microsecond counter's rollover.
+- SmoothieV2 can run the firmware's drilling cycles, including drilling and pecking moves with retracts.
+- SmoothieV2 records `safe_sleep` calls observed during G-code dispatch with their command context; complete handler timing and coverage remain unmeasured.
+- SmoothieV2 button-box inputs can queue G-code, M-code and SD-card file-selection actions through a bounded command queue; external button providers remain unsupported.
+- SmoothieV2 workloads can assert an allocated digital pin's physical level with `;@sim expect-pin <pin> <level>`.
+- SmoothieV2 workloads can assert the duty fraction of an allocated hardware PWM output with `;@sim expect-pwm <channel> <fraction>`.
+- SmoothieV2 module runs reject a temperature configuration if any enabled controller fails to load.
+- SmoothieV2 thermistor inputs now require distinct ADC1 channel names accepted by the firmware.
+- SmoothieV2 workloads can set an individual thermistor input with `;@sim adc ADC1_0 <value>`.
+- `run_checks_v2.sh` runs the available SmoothieV2 checks and generates a report, identifying unmeasured handler instrumentation.
+- The SmoothieV2 memory checker loads configured modules before recording allocations.
 - Event-ordered timer dispatch in the simulator, now the default: the step and slow tickers run in time order with ties broken by NVIC priority, `--fixed-tick` restores the old order. Results were identical on all workload cases and the 8 replayed PRs and the run time did not change. `tools/compare_dispatch.py` compares both modes; checkers pass extra simulator options through `SMOOTHIE_SIM_ARGS`.
 - Fault injection checker `checkers/fault_check.py` with `cases/faults/`: an over-temperature reading while a heater target is set must halt the machine through the real TemperatureControl and refuse later moves; a control run must not halt. Shown in the report as "Fault injection".
 - End-of-job position check in `gcode_to_steps` (`checkers/position_check.py`): the position integrated from the step and direction pin levels at every pulse must equal the motor step counter, the Robot's machine position and the G-code destination x steps/mm (catches lost steps, a wrong steps/mm and an inverted direction). The simulator result gains `pulse_position` and `machine_position`. Programs the parser cannot follow (`G20`, `G92`, `G28`, non-cartesian arms) are reported as not checked.

@@ -1,10 +1,11 @@
 """Unit tests of the LPC1768 heap replay (checkers/memory_check.py) and the layout parser. Run: python3 -I tests/test_memory_model.py
 Test cases follow the ones of the Carvera Firmware Simulator's tests/lpc_memory_accounting_test.cpp (Copyright (c) 2026 Konstantin Tcepliaev, GPLv3+).
 """
-import os, sys, unittest
+import os, sys, tempfile, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "checkers"))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 import memory_check as mc, lpc_dwarf, lpc_memory_layout as lay
+import stm32_memory_layout as stm32
 
 LAYOUT = {"main_sram": {"ram_start": 0x100000C8, "ram_end": 0x10008000, "heap_start": 0x10001000, "stack_limit": 0x10001400, "stack_top": 0x10008000},
           "ahb0": {"pool_start": 0x2007C100, "pool_end": 0x2007C200}}   # 1 KiB heap room, 256 B AHB pool
@@ -29,8 +30,41 @@ DWARF = """ <1><2d>: Abbrev Number: 2 (DW_TAG_class_type)
     <52>   DW_AT_byte_size   : 0x70
 """
 
+STM_MAP = """Memory Configuration
+DTCMRAM 0x20000000 0x00020000
+AXI_SRAM 0x24000000 0x00080000
+SRAM_1 0x30000000 0x00020000
+                0x24001000                __HeapBase = _end
+                0x24080000                __HeapTop = (ORIGIN (AXI_SRAM) + LENGTH (AXI_SRAM))
+                0x20001000                __dtcm_bss_end = .
+                0x2001f000                __top_DTCMRAM = (_estack - 0x1000)
+                0x30001000                __sram_1_end = .
+                0x30020000                __top_SRAM_1 = (ORIGIN (SRAM_1) + LENGTH (SRAM_1))
+"""
+
 
 class Replay(unittest.TestCase):
+    def test_trace_preserves_optional_registration_allocation_marker(self):
+        with tempfile.NamedTemporaryFile(mode='w', delete=True) as trace:
+            trace.write('B 0\na 1 24 0 a b @firmware\na 2 8 0 c\nf 1\n')
+            trace.flush()
+            self.assertEqual(mc.read_trace(trace.name), [('a', 1, 24, 0, [10, 11], True),
+                                                        ('a', 2, 8, 0, [12], False), ('f', 1)])
+
+    def test_registration_marker_preserves_firmware_bind_only(self):
+        bind = 'std::_Function_base::_Base_manager<std::_Bind<bool (Robot::*)()> >::_M_create'
+        self.assertTrue(mc.marked_firmware_bind(True, True, [bind]))
+        self.assertFalse(mc.marked_firmware_bind(True, False, [bind]))
+        self.assertFalse(mc.marked_firmware_bind(False, True, [bind]))
+        self.assertFalse(mc.marked_firmware_bind(True, True, ['simulator_bookkeeping']))
+
+    def test_simulator_timer_wrapper_is_not_firmware_heap(self):
+        wrapper = 'std::_Function_base::_Base_manager<sim_v2_named_timer(char const*, std::function<void ()>)::{lambda()#1}>::_M_create'
+        self.assertTrue(mc.simulator_owned([wrapper, 'TemperatureControl::configure'],
+                                           ['/usr/include/c++/bits/std_function.h', '/work/stages/key/src/TemperatureControl.cpp']))
+        self.assertFalse(mc.simulator_owned(['firmware_alloc', 'Firmware::tick', wrapper],
+                                            ['/work/stages/key/src/Firmware.cpp'] * 3))
+
     def test_header_and_alignment(self):
         r = mc.replay([("a", 1, 1, 0)], LAYOUT)["main_sram"]
         self.assertEqual(r["peak_live_bytes"], 16)   # 1 B + 8 B header = 9 -> minimum block 16
@@ -77,6 +111,22 @@ class Layout(unittest.TestCase):
             lay.build_layout(MAP.replace("__StackLimit", "__Other"), {})
     def test_dwarf(self):
         self.assertEqual(lpc_dwarf.parse_type_sizes(DWARF.splitlines()), {"Block": 112, "Planner": 168})   # members are ignored, hex sizes parsed
+
+    def test_stm32_layout_and_separate_pools(self):
+        layout = stm32.build_layout(STM_MAP, {})
+        result = mc.replay_stm32([('a', 1, 100, 0), ('a', 2, 100, 1), ('a', 3, 100, 2)], layout)
+        self.assertEqual(result['main_sram']['peak_live_bytes'], 112)
+        self.assertEqual(result['dtcm']['peak_live_bytes'], 104)
+        self.assertEqual(result['sram1']['peak_live_bytes'], 104)
+        self.assertEqual(result['dtcm']['pool_bytes'], 0x1e000)
+        tiny = dict(layout, dtcm={'pool_start': 0, 'pool_end': 12})
+        result = mc.replay_stm32([('a', 1, 4, 1)], tiny)
+        self.assertEqual(result['dtcm']['largest_free_block'], 4)
+        self.assertEqual(result['dtcm']['peak_live_bytes'], 8)
+        with self.assertRaises(ValueError):
+            mc.replay_stm32([('a', 1, 10, 3)], layout)
+        with self.assertRaises(ValueError):
+            stm32.build_layout(STM_MAP.replace('__sram_1_end', '__missing'), {})
 
 
 if __name__ == "__main__":

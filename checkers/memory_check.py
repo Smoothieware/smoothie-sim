@@ -111,16 +111,47 @@ def replay(events, layout):
     return {"main_sram": ms, "ahb0": As}
 
 
+def replay_stm32(events, layout):
+    """Replay heap, DTCM and SRAM1 allocations in their separate linker regions."""
+    pools = {}
+    for index, name in enumerate(('main_sram', 'dtcm', 'sram1')):
+        region = layout[name]
+        header, align, minimum, grows = ((HEADER_MAIN, ALIGN_MAIN, MIN_MAIN, True) if index == 0
+                                         else (HEADER_AHB, ALIGN_AHB, HEADER_AHB, False))
+        pools[index] = Heap(region['pool_start'], region['pool_end'], header, align, minimum, grows)
+    allocations = {}
+    for event in events:
+        if event[0] == 'a':
+            _, ident, size, index = event
+            if index not in pools:
+                raise ValueError(f'unknown STM32 memory pool {index}')
+            allocations[ident] = pools[index]
+            pools[index].alloc(ident, size)
+        else:
+            pool = allocations.pop(event[1], None)
+            if pool:
+                pool.free(event[1])
+    result = {}
+    for index, name in enumerate(('main_sram', 'dtcm', 'sram1')):
+        result[name] = pools[index].stats()
+        region = layout[name]
+        result[name]['pool_bytes'] = region['pool_end'] - region['pool_start']
+    return result
+
+
 def read_trace(path):
     base, events = 0, []
-    for line in open(path):
-        p = line.split()
-        if p[0] == "B":
-            base = int(p[1], 16)
-        elif p[0] == "a":
-            events.append(("a", int(p[1]), int(p[2]), int(p[3]), [int(x, 16) for x in p[4:]]))
-        elif p[0] == "f":
-            events.append(("f", int(p[1])))
+    with open(path) as trace:
+        for line in trace:
+            p = line.split()
+            if p[0] == "B":
+                base = int(p[1], 16)
+            elif p[0] == "a":
+                marked = p[-1] == '@firmware'
+                offsets = p[4:-1] if marked else p[4:]
+                events.append(("a", int(p[1]), int(p[2]), int(p[3]), [int(x, 16) for x in offsets], marked))
+            elif p[0] == "f":
+                events.append(("f", int(p[1])))
     return events
 
 
@@ -140,10 +171,17 @@ SIM_ELEMENT = re.compile(r"__new_allocator<(?:SimState::\w+|BlockRec|WaitRec|(?:
 
 def simulator_owned(funcs, files):
     """True when an allocation belongs to the simulator's own bookkeeping, not to the simulated firmware."""
+    if any('sim_v2_named_timer' in fn and '_Base_manager<' in fn for fn in funcs[:2]):
+        return True
     own = next((f for f in files if "/c++/" not in f and "/bits/" not in f), "")   # innermost frame outside the C++ library
     if "/sim/" in own or "/shim/" in own:
         return True
     return any(SIM_ELEMENT.search(fn) for fn in funcs[:2])
+
+
+def marked_firmware_bind(stm32, marked, funcs):
+    """Retain a firmware callback allocation even when inlining obscures its source frame."""
+    return stm32 and marked and any('_Base_manager<std::_Bind<' in fn for fn in funcs[:2])
 
 
 def arm_size_for(host_size, funcs, host_sizes, arm_sizes):
@@ -169,13 +207,19 @@ def main():
     ap.add_argument("--min-margin", type=int, default=2048, help="warn when less than this many bytes lie between the heap and the stack")
     a = ap.parse_args()
     os.makedirs(a.workdir, exist_ok=True)
-    res = Result("memory", "RAM model (heap and AHB pool)")
+    with open(a.config) as config_file:
+        is_v2 = bool(re.search(r'^\s*\[motion control\]', config_file.read(), re.M))
+    res = Result("memory", "RAM model (STM32 heap and pools)" if is_v2 else "RAM model (heap and AHB pool)")
     if not a.layout or not os.path.exists(a.layout):
-        write_result(not_measured(res, "no ARM build layout given (--layout), so the heap cannot be sized for the LPC1768"), a.out)
+        chip = 'STM32H745' if is_v2 else 'LPC1768'
+        write_result(not_measured(res, f"no ARM build layout given (--layout), so the heap cannot be sized for the {chip}"), a.out)
         return 0
     layout = json.load(open(a.layout))
+    stm32 = layout.get('architecture') == 'stm32h745'
+    if stm32 != is_v2:
+        raise ValueError('firmware configuration and ARM memory layout are for different architectures')
     trace, js = os.path.join(a.workdir, "alloc.trace"), os.path.join(a.workdir, "run.json")
-    run_sim(a.sim, a.config, js, gcode=a.gcode, extra=("--alloc-trace", trace))
+    run_sim(a.sim, a.config, js, gcode=a.gcode, modules=is_v2, extra=("--alloc-trace", trace))
     raw = read_trace(trace)
     frames = resolve_frames(a.sim, [o for e in raw if e[0] == "a" for o in e[4]])
     host_sizes = elf_type_sizes(shutil.which("readelf") or "readelf", a.sim, set(layout["type_sizes"]))
@@ -184,14 +228,33 @@ def main():
     for e in raw:
         if e[0] == "f":
             events.append(e); continue
-        _, ident, hsize, pool, offs = e
+        _, ident, hsize, pool, offs, marked = e
         funcs = [frames[o][0] for o in offs if o in frames]
         files = [frames[o][1] for o in offs if o in frames]
-        if simulator_owned(funcs, files) or (pool == 0 and not any("/stage/src/" in f for f in files)):
+        firmware_frame = any('/stage/src/' in f or re.search(r'/stages/[^/]+/src/', f) for f in files)
+        marked_bind = marked_firmware_bind(stm32, marked, funcs)
+        if not marked_bind and ((pool == 0 and (simulator_owned(funcs, files) or not firmware_frame)) or (not stm32 and simulator_owned(funcs, files))):
             dropped += 1; continue
         size, exact = arm_size_for(hsize, funcs, host_sizes, arm)
         inexact += 0 if exact else 1
         events.append(("a", ident, size, pool))
+    if stm32:
+        st = replay_stm32(events, layout)
+        res.data = {'measured': True, 'architecture': 'stm32h745', 'firmware_commit': layout.get('firmware_commit', ''),
+                    'allocations': sum(1 for e in events if e[0] == 'a'), 'size_inexact': inexact,
+                    'simulator_allocations_ignored': dropped, **st}
+        res.add('RAM model', 'info', f"{res.data['allocations']} allocations replayed; {inexact} keep host sizes")
+        import handler_coverage
+        if handler_coverage.instrumented_v2(a.sim):
+            res.add('coverage instrumentation', 'warn', 'compiler coverage instrumentation can alter allocation attribution; use a non-coverage build for the memory estimate')
+        for name, label in (('main_sram', 'AXI SRAM heap'), ('dtcm', 'DTCM pool'), ('sram1', 'SRAM1 pool')):
+            pool_stats = st[name]
+            res.expect(label, pool_stats['failed_allocations'] == 0,
+                       f"peak live {pool_stats['peak_live_bytes']} of {pool_stats['pool_bytes']} B",
+                       f"{pool_stats['failed_allocations']} allocations failed ({pool_stats['failed_bytes']} B)",
+                       warn_only=inexact > 0)
+        write_result(res, a.out)
+        return 1 if res.status == 'fail' else 0
     st = replay(events, layout)
     m, h = st["main_sram"], st["ahb0"]
     res.data = {"measured": True, "firmware_commit": layout.get("firmware_commit", ""), "allocations": sum(1 for e in events if e[0] == "a"),

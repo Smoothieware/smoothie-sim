@@ -33,6 +33,16 @@
       "reason": "waits for the planner queue to drain; accepted by the maintainers (pending final confirmation), never reported"
     }
   },
+  "v2_calls": {
+    "safe_sleep": {
+      "status": "ask-maintainer",
+      "reason": "yields while the caller waits; review whether the calling context permits it"
+    },
+    "vTaskDelay": {
+      "status": "ask-maintainer",
+      "reason": "delays the calling FreeRTOS task; review whether the calling context permits it"
+    }
+  },
   "short_wait": {
     "call": "wait_us",
     "max_us": 2,

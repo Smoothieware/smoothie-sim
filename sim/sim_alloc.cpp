@@ -5,7 +5,7 @@
 //     rewrites references in the simulator and firmware objects, never the ones inside libc and libstdc++.
 // Trace format, one text line per event (the load base lets the checker turn a return address into a symbol):
 //   B <load base hex>
-//   a <id> <host bytes> <pool 0|1> <return address offsets hex ...>
+//   a <id> <host bytes> <pool 0|1> <return address offsets hex ...> [@firmware]
 //   f <id>
 #include "sim_alloc.h"
 #include <cstdio>
@@ -18,9 +18,10 @@
 #include <link.h>
 
 namespace {
-struct Event { char op; uint32_t id, size; uint8_t pool, depth; uint64_t frames[10]; };
+struct Event { char op; uint32_t id, size; uint8_t pool, depth; bool firmware_scope; uint64_t frames[10]; };
 bool tracing = false;
 thread_local bool in_hook = false;   // our own bookkeeping allocates too: never trace that
+thread_local unsigned firmware_scope_depth = 0;
 uint32_t next_id = 1;
 uintptr_t load_base = 0;
 std::vector<Event> *events = nullptr;
@@ -31,12 +32,13 @@ int base_cb(struct dl_phdr_info *info, size_t, void *) { load_base = info->dlpi_
 void record_alloc(void *p, size_t size) {
     if (!tracing || in_hook || !p) return;
     in_hook = true;
-    Event e{}; e.op = 'a'; e.id = next_id++; e.size = (uint32_t)size;
+    Event e{}; e.op = 'a'; e.id = next_id++; e.size = (uint32_t)size; e.firmware_scope = firmware_scope_depth != 0;
     void *bt[12]; int n = backtrace(bt, 12);
     for (int i = 2; i < n && e.depth < 10; i++) e.frames[e.depth++] = (uint64_t)((uintptr_t)bt[i] - load_base);   // skip the hook and backtrace()
     events->push_back(e); (*live)[p] = e.id;
     in_hook = false;
 }
+
 void record_free(void *p) {
     if (!tracing || in_hook || !p) return;
     in_hook = true;
@@ -45,6 +47,9 @@ void record_free(void *p) {
     in_hook = false;
 }
 }
+
+void sim_alloc_firmware_scope_enter() { ++firmware_scope_depth; }
+void sim_alloc_firmware_scope_leave() { if (firmware_scope_depth) --firmware_scope_depth; }
 
 void sim_alloc_note_pool(void *p, int pool) {
     if (!tracing || in_hook || !p) return;
@@ -71,6 +76,7 @@ void sim_alloc_write(const char *path) {
         if (e.op == 'f') { fprintf(f, "f %u\n", e.id); continue; }
         fprintf(f, "a %u %u %d", e.id, e.size, e.pool);
         for (int i = 0; i < e.depth; i++) fprintf(f, " %llx", (unsigned long long)e.frames[i]);
+        if (e.firmware_scope) fputs(" @firmware", f);
         fputc('\n', f);
     }
     fclose(f);

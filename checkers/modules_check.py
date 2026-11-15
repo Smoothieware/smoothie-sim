@@ -12,12 +12,26 @@ Three independent parts:
 """
 import argparse, json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import ROOT, Result, run_sim, write_result
+from common import ROOT, Result, firmware_command_errors, run_sim, write_result
 import handler_coverage
 
 
 # SpindleMaker only builds the spindle; the event handlers live in the class it creates
 HANDLER_CLASS = {"SpindleMaker": "PWMSpindleControl"}
+
+
+def mark_v2_partial_instrumentation(checks):
+    """Keep observed failures while indicating that a clean run is incomplete."""
+    unmeasured = {'handlers did not block while running the workload',
+                  'no handler ran longer than threshold', 'module coverage'}
+    for check in checks:
+        if check['check'] not in unmeasured:
+            continue
+        limitation = 'not measured: complete SmoothieV2 handler instrumentation is not implemented'
+        if check['status'] == 'fail':
+            check['detail'] += '; ' + limitation
+        else:
+            check.update(status='warn', detail=limitation)
 
 
 def changed_files(src_root, base_root):
@@ -40,6 +54,21 @@ def merge_run(main, extra):
     for name, h in extra.get("handlers", {}).items():
         m = main.setdefault("handlers", {}).setdefault(name, {"calls": 0, "self_us": 0, "max_self_us": 0})
         m["calls"] += h.get("calls", 0); m["self_us"] += h.get("self_us", 0); m["max_self_us"] = max(m["max_self_us"], h.get("max_self_us", 0))
+    for field in ("v2_module_callback_counts", "v2_command_callback_counts", "v2_timer_callback_counts", "v2_handler_callback_counts", "v2_handler_method_counts"):
+        for name, count in extra.get(field, {}).items():
+            counts = main.setdefault(field, {})
+            counts[name] = counts.get(name, 0) + count
+    for field in ("v2_handler_method_elapsed_us", "v2_timer_callback_elapsed_us", "v2_module_callback_elapsed_us"):
+        for name, elapsed in extra.get(field, {}).items():
+            stat = main.setdefault(field, {}).setdefault(name, {"total_us": 0, "max_us": 0})
+            stat["total_us"] += elapsed["total_us"]
+            stat["max_us"] = max(stat["max_us"], elapsed["max_us"])
+
+    for name, elapsed in extra.get("v2_task_delays", {}).items():
+        stat = main.setdefault("v2_task_delays", {}).setdefault(name, {"calls": 0, "total_us": 0, "max_us": 0})
+        stat["calls"] += elapsed["calls"]
+        stat["total_us"] += elapsed["total_us"]
+        stat["max_us"] = max(stat["max_us"], elapsed["max_us"])
 
 
 def rule_for(rules, call, text=""):
@@ -80,7 +109,7 @@ def functions(path):
     return res
 
 
-def context_of(funcs, line):
+def context_of(funcs, line, registered_handlers=frozenset()):
     """handler = inside, or called from, an on_* event handler of the same file; startup = only reachable from
     constructors / on_module_loaded / config code; helper = reachable from nothing recognised in this file (a caller in
     another file may be a handler); unknown = not inside a recognised function."""
@@ -101,7 +130,7 @@ def context_of(funcs, line):
         if not callers.get(n):
             roots.add(n)
         stack.extend(callers.get(n, ()))
-    if any(n.startswith("on_") or n == "main_loop" for n in seen):
+    if any(n.startswith("on_") or n == "main_loop" or n in registered_handlers for n in seen):
         return "handler", here[0]
     if roots and all(r in STARTUP or is_ctor.get(r) for r in roots):
         return "startup", here[0]
@@ -118,7 +147,7 @@ def severity(status, context):
     return "warn" if context == "startup" else "fail"
 
 
-def scan(src_root, rules, extra=frozenset()):
+def scan(src_root, rules, extra=frozenset(), v2=False):
     """Scan rules["scan_dirs"] plus the files in `extra` (the files a PR changed, wherever they live)."""
     pats = {n: re.compile(r"(?<![\w.])" + re.escape(n) + r"\s*\(") for n, r in rules["calls"].items() if r["status"] != "allowed"}
     busy = re.compile(rules["busy_loop_pattern"])
@@ -134,6 +163,11 @@ def scan(src_root, rules, extra=frozenset()):
         if not os.path.exists(p) or any(rel.startswith(x) for x in rules["allow"]):
             continue
         funcs = None
+        registered_handlers = set()
+        if v2:
+            with open(p, errors="replace") as source:
+                text = source.read()
+            registered_handlers = set(re.findall(r'\badd_handler\s*\([^;]*?\bstd::bind\s*\(\s*&\s*(?:\w+::)+(\w+)', text))
         for ln, line in enumerate(open(p, errors="replace"), 1):
             code = re.sub(r"//.*", "", line)
             found = [(n, "") for n, rx in pats.items() if rx.search(code) and not re.match(r"\s*(void|int|bool)\s", code)]
@@ -142,7 +176,7 @@ def scan(src_root, rules, extra=frozenset()):
             for n, why in found:
                 if funcs is None:
                     funcs = functions(p)
-                ctx, fn_name = context_of(funcs, ln)
+                ctx, fn_name = context_of(funcs, ln, registered_handlers)
                 if n == "us_ticker_read":
                     status, reason = "forbidden", why
                 else:
@@ -226,6 +260,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sim", default="-", help="simulator binary; with --static-only it is not used")
     ap.add_argument("--static-only", action="store_true", help="only the source scan (for a PR tree that does not build)")
+    ap.add_argument("--firmware-version", choices=("auto", "1", "2"), default="auto",
+                    help="firmware generation; auto detects version 2 from the configuration")
     ap.add_argument("--_unused", help=argparse.SUPPRESS); ap.add_argument("--src", required=True, help="firmware tree under test")
     ap.add_argument("--base-src", help="base firmware tree: only new static violations fail")
     ap.add_argument("--base-sim", help="simulator built from the base tree: runtime waits and long handlers it also shows are reported as existing, not new")
@@ -238,13 +274,19 @@ def main():
     a = ap.parse_args()
     os.makedirs(a.workdir, exist_ok=True)
     rules = json.load(open(a.rules)); res = Result("modules", "Modules")
+    is_v2 = a.firmware_version == "2"
+    if a.firmware_version == "auto" and a.config != "-":
+        with open(a.config) as config_file:
+            is_v2 = bool(re.search(r'^\s*\[motion control\]', config_file.read(), re.M))
+    if is_v2:
+        rules["calls"].update(rules.get("v2_calls", {}))
     # A
     extra = changed_files(a.src, a.base_src) if a.base_src else frozenset()
-    hits = scan(a.src, rules, extra); res.data["static_hits"] = hits
+    hits = scan(a.src, rules, extra, v2=is_v2); res.data["static_hits"] = hits
     def describe(h):
         return f"{h['file']}:{h['line']} {h['call']} in {h['function'] or '?'} ({h['context']}; rule {h['rule']})"
     if a.base_src:
-        old = {key(h) for h in scan(a.base_src, rules, extra)}
+        old = {key(h) for h in scan(a.base_src, rules, extra, v2=is_v2)}
         new = [h for h in hits if key(h) not in old and h["severity"] != "ok"]
         res.data["new_static_hits"] = new
         res.data["existing_static_hits"] = [h for h in hits if key(h) in old and h["severity"] != "ok"]
@@ -262,12 +304,24 @@ def main():
     # B
     obj_dir = os.path.join(os.path.dirname(os.path.abspath(a.sim)), "obj")
     stage_src = os.path.join(os.path.dirname(os.path.abspath(a.sim)), "stage", "src")
+    v2_coverage = handler_coverage.prepare_v2(os.path.abspath(a.sim), a.workdir) if is_v2 else None
+    workload_env = v2_coverage[1] if v2_coverage else None
     counters = handler_coverage.available(obj_dir)
     if counters:
         handler_coverage.clear_counters(obj_dir)
-    w = run_sim(a.sim, a.config, os.path.join(a.workdir, "modules_workload.json"), gcode=a.workload, modules=True, extra=["--no-steps"])
+    w = run_sim(a.sim, a.config, os.path.join(a.workdir, "modules_workload.json"), gcode=a.workload, modules=True, extra=["--no-steps"], env=workload_env)
+    workload_errors = []
+    def record_v2_errors(run, workload):
+        if is_v2:
+            workload_errors.extend(f'{workload}: {line}' for line in firmware_command_errors(run))
+    record_v2_errors(w, a.workload)
     for n, (xcfg, xload) in enumerate(a.extra_run):
-        merge_run(w, run_sim(a.sim, xcfg, os.path.join(a.workdir, f"modules_workload_extra{n}.json"), gcode=xload, modules=True, extra=["--no-steps"]))
+        extra_workload = run_sim(a.sim, xcfg, os.path.join(a.workdir, f"modules_workload_extra{n}.json"), gcode=xload, modules=True, extra=["--no-steps"], env=workload_env)
+        record_v2_errors(extra_workload, xload)
+        merge_run(w, extra_workload)
+    if is_v2:
+        res.expect('firmware accepted the module workloads', not workload_errors,
+                   'no firmware command errors', '; '.join(workload_errors[:6]))
     gcov = handler_coverage.collect(obj_dir, stage_src) if counters else None
     waits, accepted = classify_runtime(w.get("waits", []), rules)
     old_waits, old_long = set(), set()
@@ -305,6 +359,20 @@ def main():
     res.add("module coverage", "warn" if (n_x or n_nr or n_pa) else "pass",
             f"{n_ex} of {len(cov)} event-registering module files fully exercised, {n_pa} partly, {n_nr} never run, {n_x} excluded from the simulator build"
             + ("" if counters else " (no line counters in this simulator build)"))
+    if is_v2:
+        # Command-context sleeps are only a partial observation; complete handler
+        # waits, duration and coverage are not instrumented.
+        mark_v2_partial_instrumentation(res.checks)
+        res.data['coverage'] = []
+        res.data['runtime_instrumentation'] = 'not measured'
+        for field in ('v2_module_callback_counts', 'v2_command_callback_counts', 'v2_timer_callback_counts', 'v2_handler_callback_counts', 'v2_handler_method_counts', 'v2_handler_method_elapsed_us', 'v2_timer_callback_elapsed_us', 'v2_module_callback_elapsed_us', 'v2_task_delays'):
+            res.data[field] = w.get(field, {})
+        if v2_coverage:
+            handlers = w.get('v2_handler_method_counts', {})
+            timers = w.get('v2_timer_callback_counts', {})
+            observed = handler_coverage.collect_v2(v2_coverage[0], set(handlers) | set(timers))
+            res.data['v2_handler_method_coverage'] = {name: observed[name] for name in handlers if name in observed}
+            res.data['v2_timer_callback_coverage'] = {name: observed[name] for name in timers if name in observed}
     # C
     f = ["steps", "nominal_rate", "entry_speed", "exit_speed", "acceleration", "millimeters"]
     for m in a.motion:
@@ -312,6 +380,9 @@ def main():
         base = run_sim(a.sim, a.config, os.path.join(a.workdir, "core_" + nm + ".json"), gcode=m, extra=["--no-steps"])
         full = run_sim(a.sim, a.config, os.path.join(a.workdir, "mods_" + nm + ".json"), gcode=m, modules=True, extra=["--no-steps"])
         diffs = []
+        if is_v2:
+            diffs.extend(f'{kind}: {line}' for kind, run in (('core', base), ('modules', full))
+                         for line in firmware_command_errors(run))
         if len(base["blocks"]) != len(full["blocks"]):
             diffs.append(f"block count {len(base['blocks'])} vs {len(full['blocks'])}")
         for i, (x, y) in enumerate(zip(base["blocks"], full["blocks"])):

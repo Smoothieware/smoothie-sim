@@ -278,12 +278,14 @@ def replay_html(rows):
 
 def memory_html(d):
     rows = []
-    for label, key, pool in (("Main SRAM heap", "main_sram", "heap"), ("AHB0 SRAM pool", "ahb0", "pool")):
+    stm32 = d.get('architecture') == 'stm32h745'
+    pools = (("AXI SRAM heap", "main_sram"), ("DTCM pool", "dtcm"), ("SRAM1 pool", "sram1")) if stm32 else (("Main SRAM heap", "main_sram"), ("AHB0 SRAM pool", "ahb0"))
+    for label, key in pools:
         m = d[key]
         rows.append([label] + [(f'{num(m.get(k)):,.0f}', num(m.get(k))) for k in ("peak_live_bytes", "live_bytes_at_end", "largest_free_block", "fragmented_free_bytes", "failed_allocations")]
-                    + [(f'{num(m.get("margin_to_stack_bytes")):,.0f}', num(m.get("margin_to_stack_bytes"))) if key == "main_sram" else ("", 0)])
+                    + [(f'{num(m.get("margin_to_stack_bytes")):,.0f}', num(m.get("margin_to_stack_bytes"))) if key == "main_sram" and not stm32 else ("", 0)])
     return (table([("Pool", ""), ("Peak live (B)", "num"), ("Live at end (B)", "num"), ("Largest free block (B)", "num"), ("Free but split (B)", "num"), ("Failed allocations", "num"), ("Room below stack (B)", "num")], rows, "memory")
-            + f'<p class="note">{int(num(d.get("allocations"))):,} allocations replayed on the LPC1768 layout of an ARM build; {int(num(d.get("size_inexact"))):,} keep their host size because no ARM class size matched, so the figures are estimates.</p>')
+            + f'<p class="note">{int(num(d.get("allocations"))):,} allocations replayed on the {"STM32H745" if stm32 else "LPC1768"} layout of an ARM build; {int(num(d.get("size_inexact"))):,} keep their host size because no ARM class size matched, so the figures are estimates.</p>')
 
 
 def size_html(sz):
@@ -414,6 +416,71 @@ svg .hit{fill:transparent}svg .hit:hover{fill:var(--accent-bg)}svg .stp{fill:url
 """
 
 
+def partial_method_coverage(stats, title, subject, limitation):
+    if not stats:
+        return ''
+    rows = []
+    for name, stat in sorted(stats.items()):
+        calls = int(stat.get('calls', 0))
+        hit, total = int(stat.get('lines_hit', 0)), int(stat.get('lines_total', 0))
+        rows.append([f'<code>{esc(name)}</code>', (str(calls), calls), (f'{hit} / {total}', hit)])
+    return (f'<h3>{icon("search")} {title}</h3><p class="note">{limitation}</p>'
+            + table([(subject, ''), ('Calls', 'num'), ('Lines hit', 'num')], rows))
+
+
+def partial_handler_elapsed(stats):
+    if not stats:
+        return ''
+    rows = []
+    for name, stat in sorted(stats.items()):
+        total, maximum = num(stat.get('total_us')), num(stat.get('max_us'))
+        rows.append([f'<code>{esc(name)}</code>', (fmt_us(total), total), (fmt_us(maximum), maximum)])
+    return (f'<h3>{icon("hourglass")} Partial handler elapsed time</h3>'
+            '<p class="note">Inclusive simulated time for recognized command-handler methods; '
+            'includes waits and timer callbacks, and is not processor time. Other handlers may be missing.</p>'
+            + table([('Handler', ''), ('Total', 'num'), ('Maximum', 'num')], rows))
+
+
+def partial_timer_elapsed(stats):
+    if not stats:
+        return ''
+    rows = []
+    for name, stat in sorted(stats.items()):
+        total, maximum = num(stat.get('total_us')), num(stat.get('max_us'))
+        rows.append([f'<code>{esc(name)}</code>', (fmt_us(total), total), (fmt_us(maximum), maximum)])
+    return (f'<h3>{icon("hourglass")} Partial periodic callback elapsed time</h3>'
+            '<p class="note">Inclusive simulated time for recognized periodic callbacks includes nested work; '
+            'it is not processor time. Other callbacks may be missing.</p>'
+            + table([('Callback', ''), ('Total', 'num'), ('Maximum', 'num')], rows))
+
+
+def partial_module_elapsed(stats):
+    if not stats:
+        return ''
+    rows = []
+    for name, stat in sorted(stats.items()):
+        total, maximum = num(stat.get('total_us')), num(stat.get('max_us'))
+        rows.append([f'<code>{esc(name)}</code>', (fmt_us(total), total), (fmt_us(maximum), maximum)])
+    return (f'<h3>{icon("hourglass")} Partial module callback elapsed time</h3>'
+            '<p class="note">Inclusive simulated time for halt and command-context broadcasts includes nested work; '
+            'it is not processor time. Other callbacks and individual instances are not distinguished.</p>'
+            + table([('Module callback', ''), ('Total', 'num'), ('Maximum', 'num')], rows))
+
+
+def player_task_delays(stats):
+    if not stats:
+        return ''
+    rows = []
+    for name, stat in sorted(stats.items()):
+        calls = int(stat.get('calls', 0))
+        total, maximum = num(stat.get('total_us')), num(stat.get('max_us'))
+        rows.append([f'<code>{esc(name)}</code>', (str(calls), calls), (fmt_us(total), total), (fmt_us(maximum), maximum)])
+    return (f'<h3>{icon("hourglass")} Player task delays</h3>'
+            '<p class="note">Completed player task delays include time when other simulated work runs; '
+            'they are not command-handler blocking. Other task and callback delays are not covered.</p>'
+            + table([('Task', ''), ('Calls', 'num'), ('Total', 'num'), ('Maximum', 'num')], rows))
+
+
 def build_modules(r, fw_label):
     d = r.get("data") or {}
     h = []
@@ -425,6 +492,14 @@ def build_modules(r, fw_label):
                  + "</div>")
     h.append(f'{wait_chart(d)}{handler_chart(d)}')
     h.append(coverage_html(d, fw_label) or "")
+    h.append(partial_handler_elapsed(d.get('v2_handler_method_elapsed_us')))
+    h.append(partial_timer_elapsed(d.get('v2_timer_callback_elapsed_us')))
+    h.append(partial_module_elapsed(d.get('v2_module_callback_elapsed_us')))
+    h.append(player_task_delays(d.get('v2_task_delays')))
+    h.append(partial_method_coverage(d.get('v2_handler_method_coverage'), 'Partial command-handler coverage', 'Handler',
+             'Compiler line counts for recognized command-handler methods only; this does not cover all handlers or measure processor time.'))
+    h.append(partial_method_coverage(d.get('v2_timer_callback_coverage'), 'Partial periodic callback coverage', 'Callback',
+             'Compiler line counts for recognized periodic callback methods only; this does not cover all callbacks or measure processor time.'))
     has_base = "new_static_hits" in d
     hits = d["new_static_hits"] if has_base else (d.get("static_hits") or [])
     if hits:

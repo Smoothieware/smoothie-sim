@@ -5,6 +5,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
 
+def firmware_command_errors(run):
+    """Return firmware command errors while retaining simulator output for fault tests."""
+    return [line.strip() for line in run.get('serial_out', '').splitlines()
+            if re.match(r'^\s*error:', line, re.I)]
+
+
 class Result:
     """One checker's outcome: a list of named checks, each pass / fail / warn / info."""
 
@@ -28,7 +34,7 @@ class Result:
                 "checks": self.checks, "data": self.data}
 
 
-def run_sim(binary, config, out, gcode=None, blocks_in=None, modules=False, full_steps=False, extra=(), timeout=600):
+def run_sim(binary, config, out, gcode=None, blocks_in=None, modules=False, full_steps=False, extra=(), timeout=600, env=None):
     cmd = [binary, "--config", config, "--out", out]
     if gcode:
         cmd += ["--gcode", gcode]
@@ -39,7 +45,7 @@ def run_sim(binary, config, out, gcode=None, blocks_in=None, modules=False, full
     if full_steps:
         cmd += ["--full-steps"]
     cmd += list(extra) + os.environ.get("SMOOTHIE_SIM_ARGS", "").split()   # for example --event-dispatch, to run a whole checker set in another timer mode
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     if p.returncode != 0:
         raise RuntimeError(f"simulator failed ({p.returncode}): {' '.join(cmd)}\n{p.stderr[-2000:]}")
     return json.load(open(out))

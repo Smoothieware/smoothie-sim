@@ -1,6 +1,8 @@
 # Wait rules (`rules.json`)
 
-Smoothieware must not block: delays inside handlers stall motion. `rules.json` is the table the modules checker applies.
+Blocking calls in firmware handlers can interfere with motion and command processing. `rules.json` is the table the modules checker applies; the effects depend on the firmware and calling context.
+
+For SmoothieV2, the static scan recognizes command handlers registered with `add_handler` and `std::bind`, including helpers they call in the same source file. This is a source-text heuristic, not a complete call graph or runtime coverage measurement.
 
 Every call has a status and a written reason:
 
@@ -13,6 +15,7 @@ Every call has a status and a written reason:
 Other keys:
 
 - `busy_loop_pattern`: regex for busy loops (`us_ticker_read`).
+- `v2_calls`: additional SmoothieV2 sleep calls flagged for maintainer review; task delays do not necessarily block other tasks.
 - `scan_dirs`: directories the static scan covers; `allow`: files exempt from the scan (shell, kernel, utils).
 - `accepted_runtime_waits`: short waits accepted with a reason (display bit-bang timing of 100 us or less).
 - `known_debt_runtime_waits`: waits that exist today and stay reported as warnings.

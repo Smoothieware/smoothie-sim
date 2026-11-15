@@ -7,7 +7,7 @@ Runs cases/faults/overtemp.gcode (heater target set, then the thermistor reads f
 The fault run must print the firmware's MAXTEMP error and "HALT asserted", switch the heater target off and refuse the move after the halt; the control run must do none of that.
 Needs the `modules` workload build (TemperatureControl compiled in); a config without a temperature_control section is reported as not checked.
 """
-import argparse, json, os, sys
+import argparse, json, os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import Result, run_sim, write_result
@@ -35,7 +35,8 @@ def main():
     a = ap.parse_args()
     os.makedirs(a.workdir, exist_ok=True)
     res = Result("faults", "Fault injection")
-    if "temperature_control" not in open(a.config).read():
+    config = open(a.config).read()
+    if "temperature_control" not in config and not re.search(r'^\s*\[temperature control\]', config, re.M):
         res.add("over-temperature halt", "info", "not checked: the config has no temperature_control section")
     else:
         runs = [run_sim(a.sim, a.config, os.path.join(a.workdir, name + ".json"), gcode=os.path.join(HERE, "cases/faults", name + ".gcode"), modules=True, extra=["--no-steps"])

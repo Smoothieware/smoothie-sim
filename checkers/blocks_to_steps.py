@@ -11,7 +11,7 @@ With --gcode instead of --blocks the G-code is first run through the simulator (
 """
 import argparse, json, math, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import Result, run_sim, write_result, trapezoid_profile
+from common import Result, firmware_command_errors, run_sim, write_result, trapezoid_profile
 import position_check
 
 
@@ -56,7 +56,9 @@ def check(res, blocks_in, sim, spm):
         for k in range(len(fin)):
             s = b["steps"][k] if k < len(b["steps"]) else 0
             net[k] += -s if (b["direction_bits"] >> k) & 1 else s
-    res.expect("final actuator position equals signed sum of planned steps", net == fin, f"{fin}", f"planned {net}, machine {fin}")
+    initial = sim.get("initial_steps", [0] * len(fin))
+    expected = [int(initial[i]) + net[i] for i in range(len(fin))]
+    res.expect("final actuator position equals signed sum of planned steps", expected == fin, f"{fin}", f"initial position and planned steps give {expected}, machine {fin}")
 
 
 def main():
@@ -76,6 +78,9 @@ def main():
     if a.gcode:
         src = os.path.join(a.workdir, "stage1.json")
         stage1 = run_sim(a.sim, a.config, src, gcode=a.gcode, modules=a.modules, extra=["--no-steps"])
+        errors = firmware_command_errors(stage1)
+        if errors:
+            res.add('firmware accepted the motion workload', 'fail', '; '.join(errors[:6]))
     blocks_in = json.load(open(src))["blocks"]
     inj = os.path.join(a.workdir, "blocks_in.txt"); write_injector(blocks_in, inj)
     out = os.path.join(a.workdir, name + ".json")

@@ -8,7 +8,7 @@ Runs the real Smoothieware serial/G-code/Robot/Planner code in the simulator and
 """
 import argparse, json, math, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import Result, run_sim, write_result, parse_gcode_endpoints
+from common import Result, firmware_command_errors, run_sim, write_result, parse_gcode_endpoints
 
 REL = 1e-4          # relative tolerance for float fields compared with a reference
 ABS = 1e-3
@@ -28,8 +28,10 @@ def check_invariants(res, sim, gcode, cartesian):
         for i in range(n):
             s = b["steps"][i] if i < len(b["steps"]) else 0
             net[i] += -s if (b["direction_bits"] >> i) & 1 else s
-    res.expect("signed block steps add up to the final actuator position", net == [int(x) for x in sim["final_steps"]],
-               f"net steps {net}", f"blocks give {net} but machine ended at {sim['final_steps']}")
+    initial = sim.get("initial_steps", [0] * n)
+    expected = [int(initial[i]) + net[i] for i in range(n)]
+    res.expect("signed block steps add up to the final actuator position", expected == [int(x) for x in sim["final_steps"]],
+               f"initial steps {initial}, net steps {net}", f"initial steps and blocks give {expected} but machine ended at {sim['final_steps']}")
     # independent end-point model of the G-code
     if gcode:
         pos, moves = parse_gcode_endpoints(gcode)
@@ -49,7 +51,7 @@ def check_invariants(res, sim, gcode, cartesian):
         reach = abs(b["exit_speed"] ** 2 - b["entry_speed"] ** 2) / (2 * b["acceleration"]) if b["acceleration"] > 0 else 0
         if reach > b["millimeters"] * 1.001 + 1e-3:
             bad.append(f"{sec}: speed change {b['entry_speed']:.2f}->{b['exit_speed']:.2f} needs {reach:.3f} mm at {b['acceleration']} mm/s2, block is {b['millimeters']:.3f} mm")
-        if not (b["accelerate_until"] <= b["decelerate_after"] <= max(b["total_move_ticks"], b["decelerate_after"])):
+        if not (b["accelerate_until"] <= b["decelerate_after"] <= b["total_move_ticks"]):
             bad.append(f"{sec}: trapezoid ticks out of order ({b['accelerate_until']}, {b['decelerate_after']}, {b['total_move_ticks']})")
         if b["max_entry_speed"] + 1e-3 < b["entry_speed"]:
             bad.append(f"{sec}: entry speed {b['entry_speed']:.3f} above junction limit {b['max_entry_speed']:.3f}")
@@ -102,6 +104,9 @@ def main():
     os.makedirs(a.workdir, exist_ok=True)
     sim = run_sim(a.sim, a.config, os.path.join(a.workdir, "gcode_to_blocks.json"), gcode=a.gcode, modules=a.modules, extra=["--no-steps"])
     res = Result("gcode_to_blocks", "G-code to blocks")
+    errors = firmware_command_errors(sim)
+    if errors:
+        res.add('firmware accepted the motion workload', 'fail', '; '.join(errors[:6]))
     check_invariants(res, sim, a.gcode, a.cartesian)
     if a.reference:
         compare(res, sim, json.load(open(a.reference)), "reference")
