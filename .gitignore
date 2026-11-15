@@ -21,3 +21,6 @@ __pycache__/
 
 # Local agent instructions (not published)
 /CLAUDE.md
+/CHATROOM.md
+/CHATROOM.archive.md
+/.ilium/chatroom-removed-*.md
